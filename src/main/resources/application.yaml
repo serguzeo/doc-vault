@@ -1,0 +1,20 @@
+server:
+  address: 0.0.0.0
+  port: 8000
+
+spring:
+  servlet:
+    multipart:
+      max-file-size: ${MAX_FILE_SIZE:64MB}
+      max-request-size: ${MAX_REQUEST_SIZE:65MB}
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+
+docvault:
+  s3:
+    endpoint: ${S3_ENDPOINT:http://localhost:9000}
+    download-endpoint: ${S3_DOWNLOAD_ENDPOINT:${docvault.s3.endpoint}}
+    region: ${S3_REGION:us-east-1}
+    bucket: ${S3_BUCKET:docvault}
+    access-key: ${S3_ACCESS_KEY:minioadmin}
+    secret-key: ${S3_SECRET_KEY:minioadmin}

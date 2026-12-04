@@ -1,0 +1,102 @@
+### 2. Структура и метаданные
+# В бакете docvault размещаются contract.pdf с метаданными и тегами и текстовый объект public/example.txt.
+# check structure проверяет точные ключи обоих объектов.
+# docker compose exec -T worker mc alias set local http://minio:9000 minioadmin minioadmin
+# docker compose exec -T worker mc pipe --attr 'Content-Type=application/pdf;owner=user-12345;filename=contract.pdf' --tags 'type=original&visibility=private' local/docvault/docs/user-12345/originals/contract.pdf < docs/technical-task.pdf
+# printf '%s\n' 'Hello from DocVault' | docker compose exec -T worker mc pipe --attr 'Content-Type=text/plain' local/docvault/public/example.txt
+# docker compose run --rm helper check structure
+
+### 3. Версионирование
+# После включения версионирования один PDF трижды загружается под ключом contract.pdf.
+# docker compose exec -T worker mc version enable local/docvault
+# for version in 1 2 3; do
+#   docker compose exec -T worker mc pipe --attr 'Content-Type=application/pdf;owner=user-12345;filename=contract.pdf' --tags 'type=original&visibility=private' local/docvault/docs/user-12345/originals/contract.pdf < docs/technical-task.pdf || break
+# done
+# Удаление создаёт delete marker. check versioning снимает маркер и проверяет восстановление объекта.
+# docker compose exec -T worker mc rm local/docvault/docs/user-12345/originals/contract.pdf
+# docker compose run --rm helper check versioning
+
+### 4. Multipart
+# Размер тестового PDF доводится до 50 МиБ комментариями перед startxref. Файл загружается частями по 5 МиБ.
+# python3 -c 'from pathlib import Path; head, tail = Path("docs/technical-task.pdf").read_bytes().rsplit(b"\nstartxref\n", 1); padding = (b"\n%" + b"x" * 1022) * (50 * 1024); Path("/tmp/docvault-big.pdf").write_bytes(head + padding + b"\nstartxref\n" + tail)'
+# docker compose exec -T worker mc pipe --part-size 5242880 --attr 'Content-Type=application/pdf;owner=user-12345;filename=big.pdf' --tags 'type=original&visibility=private' local/docvault/docs/user-12345/originals/big.pdf < /tmp/docvault-big.pdf
+# docker compose run --rm helper check multipart
+
+### 5. Политика доступа и подписанная ссылка
+# Политика бакета разрешает анонимный GET для объектов с префиксом public/.
+# printf '%s\n' '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":["*"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::docvault/public/*"]}]}' | docker compose exec -T worker sh -c 'policy=$(mktemp) && cat > "$policy" && mc anonymous set-json "$policy" local/docvault'
+# docker compose run --rm helper check access
+
+# API выдаёт подписанную ссылку на contract.pdf со сроком действия 3600 секунд.
+GET http://localhost:8000/api/v1/documents/contract/url
+X-API-Key: user-12345
+
+### 5. Скачивание PDF по подписанной ссылке
+# Адрес запроса берётся из поля url предыдущего ответа.
+GET https://example.invalid/signed-url
+
+### 5. Анонимное чтение public/example.txt
+# Ожидается 200.
+GET http://localhost:9000/docvault/public/example.txt
+
+### 5. Анонимное чтение contract.pdf
+# Ожидается 403.
+GET http://localhost:9000/docvault/docs/user-12345/originals/contract.pdf
+
+### 6. Lifecycle
+# Для переноса используется уровень COLD. При его отсутствии регистрируется бакет docvault-cold.
+# docker compose exec -T worker mc ilm tier ls local
+# docker compose exec -T worker mc mb --ignore-existing local/docvault-cold
+# docker compose exec -T worker mc ilm tier add minio local COLD --endpoint http://minio:9000 --access-key minioadmin --secret-key minioadmin --bucket docvault-cold
+# При импорте применяются два правила из таблицы ТЗ. Старые версии удаляются через 7 дней, TXT переносятся в COLD через день.
+# printf '%s\n' '{"Rules":[{"ID":"ExpireOldVersions","Status":"Enabled","Filter":{"Prefix":"docs/"},"NoncurrentVersionExpiration":{"NoncurrentDays":7}},{"ID":"TransitionConverted","Status":"Enabled","Filter":{"And":{"Prefix":"docs/","Tags":[{"Key":"type","Value":"converted"}]}},"Transition":{"Days":1,"StorageClass":"COLD"}}]}' | docker compose exec -T worker mc ilm rule import local/docvault
+# docker compose run --rm helper check lifecycle
+
+### 7. События MinIO и конвертация PDF
+# При отсутствии правила настраивается вебхук воркера и регистрируется событие PUT для PDF под префиксом docs/.
+# docker compose exec -T worker mc event list local/docvault
+# docker compose exec -T worker mc admin config set local notify_webhook:primary endpoint=http://worker:8090 queue_limit=10000
+# docker compose exec -T worker mc admin service restart --wait local
+# docker compose exec -T worker mc event add local/docvault arn:minio:sqs::primary:webhook --event put --prefix docs/ --suffix .pdf
+# docker compose exec -T worker mc event list local/docvault
+
+POST http://localhost:8000/api/v1/documents
+X-API-Key: user-12345
+Content-Type: multipart/form-data; boundary=DocVaultBoundary
+
+--DocVaultBoundary
+Content-Disposition: form-data; name="file"; filename="contract.pdf"
+Content-Type: application/pdf
+
+< ./technical-task.pdf
+--DocVaultBoundary--
+
+### 7. Проверка результата конвертации
+# После загрузки по doc_id проверяется появление TXT. check events повторяет сценарий со своим PDF.
+# docker compose exec -T worker mc cat local/docvault/docs/user-12345/converted/text/DOC_ID.txt
+# docker compose run --rm helper check events
+
+### 8. Отказоустойчивость
+# На учебном стенде сначала проверяется совместимость Docker API. Затем erasure останавливает MinIO, очищает drive3 и сравнивает контрольные суммы до и после восстановления.
+# docker compose run --rm --entrypoint docker helper version
+# docker compose run --rm -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 helper erasure
+# docker compose run --rm helper check resilience
+
+### 9. Аналитика и S3 Select
+POST http://localhost:8000/api/v1/analytics/rebuild
+X-API-Key: user-12345
+
+### 9. Проверка CSV и S3 Select
+# POST формирует отчёт. REPORT_KEY соответствует полю key в ответе.
+# docker compose exec -T worker mc cat local/docvault/REPORT_KEY
+# docker compose exec -T worker mc sql --csv-input 'fh=USE' --query 'SELECT * FROM S3Object' local/docvault/REPORT_KEY
+# docker compose run --rm helper check select
+# SELECT * подтверждает чтение отчёта через S3 Select. Запросы helper с GROUP BY завершаются ошибкой разбора SQL.
+
+### 10. Финальная проверка
+# Общий прогон идёт после восстановления contract.pdf. Результат проверки delete marker фиксируется отдельно в пункте 3.
+# docker compose run --rm helper check all
+# Результаты этапов фиксируются скриншотами или видео с выводом проверок.
+
+# Дополнительная проверка API. Ожидается 401.
+GET http://localhost:8000/api/v1/documents

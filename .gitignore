@@ -1,1 +1,5 @@
 /.idea/
+/drive[1-4]/
+/.gradle/
+/.kotlin/
+/build/
